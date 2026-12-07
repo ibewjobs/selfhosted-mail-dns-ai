@@ -1,0 +1,5 @@
+secrets.env
+*.bak
+# Any .env or .env.* copy holds live secrets; only the example is tracked
+.env*
+!.env.example

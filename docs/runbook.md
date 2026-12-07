@@ -1,0 +1,88 @@
+# Runbook: self-hosted mail, hidden-primary DNS and a fenced-in AI agent on one VPS
+
+This guide builds a single Debian 13 VPS that runs:
+
+- **Mailcow** for mail on several domains;
+- a **hidden-primary PowerDNS** server that feeds free public secondaries;
+- **Caddy** in front of every web service, Mailcow's included;
+- **OpenClaw**, an AI agent reached over Telegram, which can change mail aliases and DNS records only through two root-owned wrapper scripts.
+
+It was written while building and running a real server, then made generic. Every domain is `example.com`, `example.net` or `example.org`. Every address is from the documentation ranges `192.0.2.0/24` and `2001:db8::/32`. Replace them with your own in `site.env` and the commands read them from there.
+
+## Overview
+
+| Area | Choice | Why |
+| --- | --- | --- |
+| Mail | Mailcow, in Docker | One mail hostname with one valid certificate for every domain, so clients never show certificate prompts; the whole stack lives in one folder you can rebuild |
+| DNS primary | PowerDNS Authoritative from Debian's own packages, hidden | Its HTTP API is what the agent's DNS wrapper drives; running outside Docker keeps the host firewall in charge of port 53 |
+| DNS secondaries | Hurricane Electric and BuddyNS (free tiers), optionally OVH or Puck | Separate networks and operators, so one outage can't take your MX records offline, and the primary's address never appears in NS records |
+| Web | Caddy owns ports 80/443 and routes each hostname to its app, Mailcow's web interface included | One place for every site and every certificate; Mailcow sits behind it on localhost, as in Mailcow's own Caddy guide |
+| AI agent | OpenClaw on Telegram long polling, one user ID allowlisted, exec limited to two wrapper scripts | Narrow tools with validation instead of raw API keys |
+
+Sending servers and your mail clients reach Mailcow directly. DNS answers come only from the secondaries. The agent reaches mail and DNS only through the two root-owned wrappers.
+
+**Fill these in once.** Every command below reads them from `/opt/stack/site.env` (created in Phase 2), so the blocks paste as written.
+
+| Variable | Example | Notes |
+| --- | --- | --- |
+| `PRIMARY_DOMAIN` | `example.com` | The domain your own inbox lives on |
+| `MAIL_HOST` | `mx.example.com` | The one hostname for every client, the MX target and rDNS |
+| `HOST_FQDN` | `srv.example.com` | The server's own hostname, deliberately different from `MAIL_HOST` |
+| `IPV4` | `192.0.2.10` | The VPS |
+| `IPV6` | `2001:db8::10` | The VPS |
+| `TG_ID` | `123456789` | Your numeric Telegram user ID (ask @userinfobot) |
+| `MAIL_DOMAINS` | `"example.com example.net example.org"` | Every domain Mailcow serves |
+| `PRIMARY_MAILBOX` | `you@example.com` | Where agent-created aliases deliver |
+
+**How to use this runbook.** Work top to bottom, and finish each phase's checklist before starting the next. Commands run as root unless a block says otherwise.
+
+**Becoming root.** Run `sudo -i` once at the start of each session, then paste blocks as written. Don't put `sudo` in front of individual lines instead: in a line like `echo ... >> /etc/hosts`, the redirect still runs as your user and fails. And don't paste a block that starts with `sudo -i` while you're already root: the new shell swallows the rest of the paste.
+
+**Don't assume packages exist.** The VPS image this was built on shipped without cron and without nftables. Check, then install with `--no-install-recommends` where noted.
+
+## Phase 0 — Preflight
+
+Three checks decide whether the plan works at all: outbound port 25, reverse DNS, and a clean restore point. Do them before installing anything.
+
+**0.1 Outbound port 25.** If this fails, stop and open a ticket with your provider; self-hosted mail can't work without it.
+
+```bash
+apt update && apt install -y netcat-openbsd dnsutils
+nc -4 -zv -w5 gmail-smtp-in.l.google.com 25
+nc -6 -zv -w5 gmail-smtp-in.l.google.com 25
+```
+
+**0.2 Nothing else on the mail ports.** Debian sometimes ships Exim, which takes port 25 and blocks Mailcow.
+
+```bash
+ss -tlpn | grep -E ':(25|53|80|443|465|587|993) '
+apt purge -y 'exim4*' 2>/dev/null; apt autoremove -y
+```
+
+**0.3 Forward records for the mail name.** Wherever your DNS lives today, add `mx.example.com` as an A record to `192.0.2.10` and an AAAA record to `2001:db8::10`. It's a new name, so nothing that already receives mail changes.
+
+**0.4 Reverse DNS.** In your provider's panel, set the PTR of both addresses to `mx.example.com`. Most providers check that the name resolves forward first, so wait for 0.3.
+
+```bash
+dig +short -x 192.0.2.10
+dig +short -x 2001:db8::10
+```
+
+Both should return `mx.example.com.`. If the provider won't set the IPv6 PTR, disable IPv6 in Mailcow in Phase 5. Never send mail over IPv6 without a PTR record.
+
+**0.5 Low TTLs before any cutover.** If the domains already have DNS and mail elsewhere, set every record to 300 seconds at least a day before Phases 4 and 6. When MX and nameservers change later, the world follows within five minutes, and a mistake can be rolled back just as fast. Phase 4 raises the stable records again.
+
+**0.6 Baseline and restore point.**
+
+```bash
+cat /etc/os-release | head -3; nproc; free -h; df -h /; timedatectl status | grep -E 'synchronized|NTP'
+```
+
+NTP must show as synchronized, because Mailcow's two-factor codes depend on accurate time. Then take a manual snapshot in the provider panel, labeled "clean Debian 13".
+
+- [ ] Port 25 connects
+- [ ] No Exim or other listener on mail ports
+- [ ] `mx.` resolves to both addresses
+- [ ] Both PTRs return `mx.example.com`
+- [ ] Snapshot taken
+
