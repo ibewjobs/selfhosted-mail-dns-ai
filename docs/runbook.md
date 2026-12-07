@@ -854,3 +854,75 @@ Disabling 45 plugins one by one takes several minutes. To confirm isolation, che
 - [ ] "List the mail aliases" still works
 - [ ] A request to read a web page is refused, with no workaround attempted
 
+## Phase 8 — Backups and monitoring
+
+A nightly job backs up Mailcow and PowerDNS locally, commits the zones to git, and pushes everything offsite encrypted with restic. Encryption happens before upload, so the storage provider holds only ciphertext.
+
+**8.1 Nightly backup.** Add `RESTIC_REPOSITORY`, `RESTIC_PASSWORD`, the storage provider's credentials (for Backblaze B2: `B2_ACCOUNT_ID`, `B2_ACCOUNT_KEY`) and `HC_URL` (8.2) to `secrets.env`. Keep a copy of `RESTIC_PASSWORD` in your password manager too: if the server is lost, the backups can't be opened without it. The job is [`scripts/nightly.sh`](../scripts/nightly.sh), following [Mailcow's backup docs](https://docs.mailcow.email/backup_restore/b_n_r-backup/).
+
+```bash
+apt install -y restic && apt install -y --no-install-recommends cron
+chmod 700 /opt/stack/scripts/nightly.sh
+set -a; . /opt/stack/secrets.env; set +a; restic init
+echo '30 3 * * * root /opt/stack/scripts/nightly.sh >> /var/log/stack-nightly.log 2>&1' > /etc/cron.d/stack-nightly
+/opt/stack/scripts/nightly.sh     # first run by hand
+```
+
+**8.2 Monitoring.** Two free external checks catch most failures:
+
+| Check | Service | Alerts when |
+| --- | --- | --- |
+| Nightly heartbeat | A healthchecks.io check; its ping URL is `HC_URL` | The backup didn't finish in the last 25 hours |
+| Ports 25, 465, 993 and HTTPS on `mx.example.com` | Any uptime monitor with TCP port checks | Mailcow is down, or its certificate is near expiry |
+
+DMARC reports arrive daily at `dmarc@` as zipped XML. Skim them for a few weeks: they show who is sending as your domains and whether your own mail passes.
+
+**8.3 Restore test.** Do this once now and again each year. Untested backups are a hope, not a backup.
+
+```bash
+restic snapshots
+restic restore latest --target /root/restore-test --include /var/backups/stack/pdns.sqlite3
+sqlite3 /root/restore-test/var/backups/stack/pdns.sqlite3 'select count(*) from domains;'   # one per zone
+rm -rf /root/restore-test
+```
+
+- [ ] Nightly job ran, restic shows a snapshot, healthchecks.io is green
+- [ ] Restore test returned one row per zone
+
+## Appendix — Claude Code remote control (optional)
+
+Lets you reach Claude Code on the server from the Claude app or claude.ai/code without SSH. A root systemd service starts `claude remote-control` in `/opt/stack` inside its own tmux server at boot, and restarts it 10 seconds after it exits. The unit is [`systemd/claude-remote.service`](../systemd/claude-remote.service).
+
+It runs as root, so anyone who can sign in to your Claude account can drive a root shell here. Keep two-factor login on for that account, and leave sessions in the normal permission mode so risky commands still ask for approval. A `CLAUDE.md` in `/opt/stack` (see this repository's) tells the assistant which actions need your approval every time.
+
+```bash
+install -m 644 /opt/stack/systemd/claude-remote.service /etc/systemd/system/
+systemctl daemon-reload && systemctl enable --now claude-remote
+tmux -L claude-rc attach        # look at it; leave with Ctrl-b then d (don't type exit)
+systemctl disable --now claude-remote && rm /etc/systemd/system/claude-remote.service   # undo
+```
+
+- `-L claude-rc` gives the service its own tmux server. Without it, `tmux new-session` joins any tmux server already running as root (an SSH session, say), the service's cgroup is left empty, and systemd marks the service finished right after starting it.
+- Don't name the session `claude`: an SSH tmux session may already use that name, and the unit's ExecStop kills its session by name.
+- `--spawn=same-dir` answers the first-run "Spawn mode for this project" question, which would otherwise wait forever at boot.
+- `/opt/stack` must already be trusted (run `claude` there once by hand) and root must be logged in to Claude.
+
+## Done, and how to back out
+
+The build is done when every item below holds at once.
+
+- [ ] Clients open with no certificate prompt
+- [ ] A message to an alias on each domain arrives in your inbox
+- [ ] mail-tester scores 9/10 or better; Gmail shows SPF, DKIM and DMARC PASS
+- [ ] Every NS returns the same serial, and Zonemaster reports no errors
+- [ ] An alias requested over Telegram is created and announced; a refused request is announced too
+- [ ] Last night's backup reached restic, and the restore test passed
+
+| If it goes wrong after | Back out by | Time to take effect |
+| --- | --- | --- |
+| Phases 0–2 | Restoring the "clean Debian 13" or "hardened base" snapshot | Minutes |
+| Phase 3 | `systemctl stop pdns`; nothing public changed | Immediate |
+| Phase 4, before the delegation change | Removing the zones from the secondaries | Minutes |
+| Phase 4, after the delegation change | Setting the registrar's nameservers back to the previous set | Up to 48 hours |
+| Phase 6 | Reverting the MX records to the previous host | About 5 minutes, with 300-second TTLs |
+| Phase 7 | `systemctl --user disable --now openclaw-gateway` as claw; `rm /etc/sudoers.d/claw-tools` | Immediate |

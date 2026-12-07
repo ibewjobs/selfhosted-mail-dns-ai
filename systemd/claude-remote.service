@@ -1,0 +1,21 @@
+[Unit]
+Description=Claude Code remote-control for /opt/stack, in tmux session "claude-rc"
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=forking
+User=root
+WorkingDirectory=/opt/stack
+Environment=HOME=/root
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# tmux keeps a terminal attached so you can look in with: tmux -L claude-rc attach (detach: Ctrl-b then d).
+# The loop restarts remote-control 10 s after it exits, e.g. after a network drop.
+ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s claude-rc -c /opt/stack \
+  'while true; do claude remote-control --name srv-stack --spawn=same-dir; echo "exited $?, restarting in 10s"; sleep 10; done'
+ExecStop=/usr/bin/tmux -L claude-rc kill-session -t claude-rc
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
