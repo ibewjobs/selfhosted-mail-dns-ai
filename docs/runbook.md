@@ -246,3 +246,89 @@ hostname -f              # still srv.example.com (1.1)
 - [ ] After reboot, both `inet host` and Docker's tables are present
 - [ ] `/opt/stack` committed; `secrets.env` is mode 600 and not tracked
 
+## Phase 3 — PowerDNS hidden primary
+
+PowerDNS Authoritative 4.9 comes from Debian's own packages, with a SQLite backend and its API on localhost only. It listens on the public address, but the firewall lets only the secondaries reach port 53. Nothing public changes in this phase.
+
+**3.1 Install.**
+
+```bash
+ss -ulpn | grep ':53 '        # systemd-resolved on 127.0.0.53/.54 is fine; nothing else
+apt install -y pdns-server pdns-backend-sqlite3 sqlite3
+systemctl stop pdns
+rm -f /etc/powerdns/pdns.d/bind.conf
+SCHEMA=$(dpkg -L pdns-backend-sqlite3 | grep '/schema/schema.sqlite3.sql$')
+sqlite3 /var/lib/powerdns/pdns.sqlite3 < "$SCHEMA"
+chown pdns:pdns /var/lib/powerdns/pdns.sqlite3
+```
+
+**3.2 Config.** Generate the API key, keep the plaintext in `secrets.env`, and put only the hash in the config. PowerDNS has accepted hashed keys since 4.6.
+
+```bash
+# paste this block on its own
+KEY=$(openssl rand -hex 32)
+sed -i "s/^PDNS_API_KEY=.*/PDNS_API_KEY=$KEY/" /opt/stack/secrets.env
+echo "$KEY"                      # copy this line
+HASH=$(pdnsutil hash-password)   # no prompt appears: paste the key, press Enter
+```
+
+`pdnsutil` waits with no prompt and doesn't echo the key as you paste it. Run `echo "$HASH"`: it should print one line starting with `$scrypt$`. Then write [`pdns/10-stack.conf`](../pdns/10-stack.conf) with your addresses and that hash, and link it in:
+
+```bash
+ln -sf /opt/stack/pdns/10-stack.conf /etc/powerdns/pdns.d/10-stack.conf
+```
+
+Setting `only-notify` to empty stops PowerDNS from notifying every NS record. Hurricane Electric, for one, takes NOTIFY on a different host from the ones that serve your zone.
+
+**3.3 One list for transfers and the firewall.** Each secondary pulls zones from specific addresses, and those addresses belong in two places: PowerDNS's transfer ACL and the nftables set. [`scripts/apply-secondaries.sh`](../scripts/apply-secondaries.sh) writes both from the single file [`pdns/secondaries.txt`](../pdns/secondaries.txt), so they can't drift apart.
+
+| Secondary | Allow AXFR from | Send NOTIFY to |
+| --- | --- | --- |
+| Hurricane Electric | 216.218.133.2, 2001:470:600::2, 216.218.130.2 | 216.218.130.2 (ns1.he.net) |
+| BuddyNS | The transfer hosts listed in BuddyNS's documentation | None on the free tier; it polls |
+| OVH (optional) | The server name the panel shows after you add a domain; `dig +short` it | Same |
+| Puck (optional) | `dig +short puck.nether.net A` | Same |
+
+Confirm the HE addresses on HE's slave-zone page when you add the zones; they come from forum posts, not official documentation.
+
+```bash
+chmod +x /opt/stack/scripts/apply-secondaries.sh
+/opt/stack/scripts/apply-secondaries.sh
+```
+
+Rerun the script whenever you edit the list. To find an address you missed, log dropped DNS traffic until the next reload; a refused secondary shows up within a minute of a NOTIFY or a refresh.
+
+```bash
+nft add rule inet host input meta l4proto { tcp, udp } th dport 53 log prefix '"dns-drop: "'
+journalctl -kf | grep dns-drop
+```
+
+**3.4 Create or import the zones.** For a brand-new zone:
+
+```bash
+set -a; . /opt/stack/site.env; set +a
+for d in $MAIL_DOMAINS; do
+  pdnsutil create-zone "$d"
+  pdnsutil set-kind "$d" primary
+  pdnsutil set-meta "$d" SOA-EDIT-API DEFAULT
+  pdnsutil replace-rrset "$d" @ SOA 3600 "$HOST_FQDN. hostmaster.$PRIMARY_DOMAIN. 1 3600 600 1209600 3600"
+  pdnsutil replace-rrset "$d" @ NS 86400 ns2.he.net. ns3.he.net. b.ns.buddyns.com. c.ns.buddyns.com.
+  pdnsutil check-zone "$d"
+done
+```
+
+To import an existing BIND zone file instead, run it through `named-compilezone` first (package `bind9-utils`). That normalizes quoting (CAA values in particular), and an `awk` filter drops old DNSSEC records that PowerDNS would otherwise serve as stale data:
+
+```bash
+named-compilezone -q -i none -f text -F text -o - example.com example.com.hosts \
+  | awk '$4 !~ /^(RRSIG|NSEC|NSEC3|NSEC3PARAM|DNSKEY|CDS|CDNSKEY|TYPE65534)$/' > example.com.zone
+pdnsutil load-zone example.com example.com.zone
+pdnsutil set-kind example.com primary && pdnsutil set-meta example.com SOA-EDIT-API DEFAULT
+```
+
+`SOA-EDIT-API DEFAULT` makes every API change bump the serial, which is what triggers NOTIFY. Without it, changes the agent makes through the API in Phase 7 would never reach the secondaries.
+
+- [ ] `systemctl status pdns` is active; `ss -tulpn | grep :53` shows pdns on the public address and 127.0.0.1
+- [ ] `curl -s -H "X-API-Key: $PDNS_API_KEY" http://127.0.0.1:8081/api/v1/servers/localhost/zones | jq length` returns the number of zones
+- [ ] From another machine, `dig @192.0.2.10 example.com SOA` times out (the firewall is doing its job)
+
