@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# mail-alias add <name>@<domain> | remove <name>@<domain> | list
+set -euo pipefail
+. /opt/stack/site.env; . /opt/stack/secrets.env
+LOG=/var/log/stack-tools.log; ARGS="$*"
+PROTECTED=" postmaster abuse dmarc hostmaster webmaster "
+TAG=openclaw   # Mailcow private comment on every alias this script creates; remove requires it
+mc() { curl -sf --resolve "$MAIL_HOST:443:127.0.0.1" -H "X-API-Key: $MAILCOW_API_KEY" \
+       -H 'Content-Type: application/json' "https://$MAIL_HOST/api/v1/$1" "${@:2}"; }
+notify() { curl -sf -o /dev/null "https://api.telegram.org/bot$TG_BOT_TOKEN/sendMessage" \
+           --data-urlencode "chat_id=$TG_ID" --data-urlencode "text=$1" || true; }
+log() { echo "$(date -Is) $1 (by ${SUDO_USER:-root})" >> "$LOG"; }
+die() { log "REFUSED mail-alias $ARGS: $*"; notify "REFUSED mail-alias $ARGS: $*"; echo "refused: $*" >&2; exit 2; }
+
+cmd=${1:-}; addr=${2:-}; addr=${addr,,}
+case "$cmd" in
+  list) mc get/alias/all | jq -r --arg t "$TAG" \
+          '.[] | "\(.address) -> \(.goto)" + (if .private_comment==$t then "  [openclaw]" else "" end)' ;;
+  add|remove)
+    [[ $addr =~ ^([a-z0-9][a-z0-9._+-]{0,63})@([a-z0-9.-]+)$ ]] || die "bad address"
+    local_part=${BASH_REMATCH[1]}; domain=${BASH_REMATCH[2]}
+    [[ " $MAIL_DOMAINS " == *" $domain "* ]] || die "domain not managed here"
+    existing=$(mc get/alias/all | jq -c --arg a "$addr" '[.[] | select(.address==$a)]') || die "mailcow lookup failed"
+    if [ "$cmd" = add ]; then
+      [ "$existing" = "[]" ] || die "alias already exists"
+      boxes=$(mc get/mailbox/all) || die "mailcow lookup failed"
+      echo "$boxes" | jq -e --arg a "$addr" 'any(.[]; .username==$a)' >/dev/null && die "a mailbox has that address"
+      mc add/alias -d "$(jq -nc --arg a "$addr" --arg g "$PRIMARY_MAILBOX" --arg t "$TAG" \
+          '{address:$a, goto:$g, active:"1", private_comment:$t}')" \
+        | jq -e '.[0].type=="success"' >/dev/null || die "mailcow rejected it"
+      msg="alias added: $addr -> $PRIMARY_MAILBOX"
+    else
+      [[ $PROTECTED == *" $local_part "* ]] && die "protected alias"
+      [ "$existing" != "[]" ] || die "no such alias"
+      echo "$existing" | jq -e --arg t "$TAG" '.[0].private_comment==$t' >/dev/null || die "not created by openclaw"
+      echo "$existing" | jq -e --arg g "$PRIMARY_MAILBOX" '.[0].goto==$g' >/dev/null || die "not a forward to the primary mailbox"
+      mc delete/alias -d "[\"$(echo "$existing" | jq -r '.[0].id')\"]" \
+        | jq -e '.[0].type=="success"' >/dev/null || die "mailcow rejected it"
+      msg="alias removed: $addr"
+    fi
+    log "OK $msg"; notify "$msg"; echo "$msg" ;;
+  *) echo "usage: mail-alias add|remove <name>@<domain> | list" >&2; exit 64 ;;
+esac

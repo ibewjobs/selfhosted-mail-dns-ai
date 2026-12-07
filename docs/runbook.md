@@ -717,3 +717,140 @@ With autodiscover live, Android mail apps may offer Exchange ActiveSync: use ser
 - [ ] Clients open with no certificate prompt
 - [ ] A week later: raise the MX TTLs to 3600
 
+## Phase 7 — The AI agent (OpenClaw)
+
+OpenClaw runs as its own unprivileged user and can run exactly two commands: `mail-alias` and `dns-record`. Each runs as root through `sudo`, checks its arguments against fixed rules, logs what it did, and messages you on Telegram whether it succeeded or was refused. The API keys stay in a root-only file the agent can't read. That's the real boundary: OpenClaw's own exec approvals "are not a per-user auth boundary" ([exec approvals](https://docs.openclaw.ai/tools/exec-approvals)), and its file tools could otherwise read the keys directly.
+
+| Rule | `mail-alias` | `dns-record` |
+| --- | --- | --- |
+| Scope | Your domains only | Your zones only |
+| Can create | Forwards to your primary mailbox, nothing else | A, AAAA, CNAME, TXT, TTL fixed at 3600 |
+| Refuses | Existing aliases, existing mailboxes, other destinations | The apex, any name starting with `_` (blocks `_acme-challenge` certificate tricks, DKIM, DMARC), mail and NS names, any name holding records the agent didn't create, a second record of the same type, CNAME conflicts |
+| Can remove | Only aliases it created (private comment `openclaw` in Mailcow) that still point at your primary mailbox, never postmaster, abuse, dmarc, hostmaster or webmaster | Only records it created (comment account `openclaw` in PowerDNS) |
+
+**7.0 Preflight.** Install everything Phase 7 leans on rather than assuming it. `systemd-container` provides `machinectl`, which 7.5 uses to get a real login session as the agent's user.
+
+```bash
+set -a; . /opt/stack/site.env; . /opt/stack/secrets.env; set +a
+apt install -y --no-install-recommends sudo curl jq git ca-certificates bind9-dnsutils systemd-container
+grep -E '^(MAIL_DOMAINS|SITE_DOMAINS|TG_ID|PRIMARY_MAILBOX)=' /opt/stack/site.env
+sed -E 's/=.+/=set/' /opt/stack/secrets.env       # names only, never the values
+systemctl is-active pdns docker caddy cron
+curl -s -o /dev/null -w 'pdns api %{http_code}\n' -H "X-API-Key: $PDNS_API_KEY" http://127.0.0.1:8081/api/v1/servers/localhost
+mc() { curl -s --resolve "$MAIL_HOST:443:127.0.0.1" -H "X-API-Key: $MAILCOW_API_KEY" "https://$MAIL_HOST/api/v1/$1"; }
+mc get/alias/all | jq -c '.[0] | keys'             # must include private_comment
+```
+
+**7.1 User, bot and model key.**
+
+```bash
+adduser --disabled-password --comment '' claw
+loginctl enable-linger claw          # lets its user service run without a login
+chmod 600 /opt/stack/secrets.env && chown root:root /opt/stack/secrets.env
+touch /var/log/stack-tools.log && chmod 640 /var/log/stack-tools.log
+```
+
+The bot: message @BotFather, `/newbot`, pick a name and a username ending in `bot`, copy the token. Send `/setjoingroups` → Disable, so nobody can add it to a group. Open the new bot and press Start: a bot can't message you until you have. Store the token without it landing in shell history:
+
+```bash
+read -rsp 'Bot token: ' T; echo
+sed -i "s|^TG_BOT_TOKEN=.*|TG_BOT_TOKEN=$T|" /opt/stack/secrets.env; unset T
+set -a; . /opt/stack/site.env; . /opt/stack/secrets.env; set +a
+curl -s "https://api.telegram.org/bot$TG_BOT_TOKEN/getMe" | jq -r .result.username
+curl -s "https://api.telegram.org/bot$TG_BOT_TOKEN/sendMessage" --data-urlencode "chat_id=$TG_ID" \
+  --data-urlencode 'text=stack tools can reach you' | jq .ok        # true, and the message arrives
+```
+
+The model key: in the Claude Console, create a workspace just for the agent, set a monthly spend limit on it, and create an API key there. A separate workspace keeps a runaway loop from spending past its cap and lets you disable this one key without touching anything else. The key goes in OpenClaw's own config (7.5), not in `secrets.env`, because the agent has to read it.
+
+**7.2 and 7.3 The wrappers.** [`bin/mail-alias`](../bin/mail-alias) and [`bin/dns-record`](../bin/dns-record). Both:
+
+- load the API keys from the root-only `secrets.env`;
+- lower-case and validate every argument against a strict regex before any API call;
+- tag what they create (`private_comment` in Mailcow, a comment with account `openclaw` in PowerDNS) and refuse to remove anything without that tag;
+- log every attempt, OK or refused, with the calling user, to `/var/log/stack-tools.log`;
+- send every OK and every refusal to your Telegram, so a probing agent is visible at once;
+- exit 2 on a refusal, with `refused: <reason>` on stderr.
+
+`dns-record add` applies four same-name rules: refuse if a record of the same type exists; refuse if any record at the name lacks the `openclaw` tag; refuse a CNAME on a name with any other record; refuse anything on a name that is a CNAME. That lets the agent add an AAAA next to its own A, and nothing else.
+
+**7.4 Wire them to the agent's user.** The scripts stay root-owned so `claw` can't edit them. It reaches them only through two shims and a sudoers rule naming exact paths.
+
+```bash
+chown root:root /opt/stack/bin/* && chmod 755 /opt/stack/bin/*
+for t in mail-alias dns-record; do
+  printf '#!/bin/sh\nexec sudo -n /opt/stack/bin/%s "$@"\n' "$t" > /usr/local/bin/$t
+  chmod 755 /usr/local/bin/$t
+done
+echo 'claw ALL=(root) NOPASSWD: /opt/stack/bin/mail-alias, /opt/stack/bin/dns-record' > /etc/sudoers.d/claw-tools
+chmod 440 /etc/sudoers.d/claw-tools && visudo -c
+```
+
+Before installing, run both scripts through `bash -n` and `shellcheck`, and exercise every refusal path against a mock Mailcow and PowerDNS API.
+
+**7.5 OpenClaw itself.** Install it as `claw` with OpenClaw's local-prefix installer, `install-cli.sh`. It needs no root and puts a pinned Node and OpenClaw under `~claw/.openclaw` ([installer](https://docs.openclaw.ai/install/installer)). Don't use `install.sh` here: on Linux it installs Node system-wide, which `claw` can't do. Work from a real login session, `machinectl shell claw@` as root, because the gateway runs as a systemd user service and plain `sudo -u claw` has no user bus.
+
+```bash
+# as root
+machinectl shell claw@
+# now as claw
+echo "$XDG_RUNTIME_DIR"; systemctl --user is-system-running     # /run/user/<uid>, then running or degraded
+curl -fsSL --proto '=https' --tlsv1.2 https://openclaw.ai/install-cli.sh | bash
+echo 'export PATH="$HOME/.openclaw/bin:$PATH"' >> ~/.bashrc; export PATH="$HOME/.openclaw/bin:$PATH"
+openclaw --version
+openclaw onboard --install-daemon     # "ask first" at discovery; Anthropic with the API key from 7.1
+openclaw gateway status --deep        # bind=loopback; listening on 127.0.0.1 and [::1] only
+```
+
+Exec: only the two wrappers. The effective policy is the intersection of the host approvals and `tools.exec`, so set both: then a later edit to `openclaw.json` alone can't loosen it. `openclaw exec-policy set` only runs with the gateway stopped ("requires exclusive offline state ownership" otherwise). As claw:
+
+```bash
+openclaw approvals allowlist add --agent main /usr/local/bin/mail-alias
+openclaw approvals allowlist add --agent main /usr/local/bin/dns-record
+openclaw config set tools.exec.mode allowlist
+openclaw gateway stop --force && sleep 3
+openclaw exec-policy set --host gateway --security allowlist --ask off --ask-fallback deny
+openclaw gateway start && sleep 5
+openclaw approvals get --gateway      # security allowlist; two allowlist rows; ask off, fallback deny
+```
+
+With ask off and a deny fallback, anything not on the list is refused outright; nothing waits for an approval tap that could be socially engineered.
+
+The skill: copy [`openclaw/skills/stack-tools/SKILL.md`](../openclaw/skills/stack-tools/SKILL.md) to `~claw/.openclaw/workspace/skills/stack-tools/`, filling in your domains and primary mailbox. It describes the two commands and says "never try to work around a refusal; report it."
+
+Telegram, with only your ID allowed. Set `allowFrom` before `dmPolicy`: OpenClaw rejects an allowlist policy with no IDs. Telegram long polling opens no inbound port and leaves no webhook URL to forge. As claw:
+
+```bash
+read -rsp 'Bot token: ' T; echo
+openclaw channels add --channel telegram --token "$T"; unset T
+openclaw config set channels.telegram.allowFrom '["<TG_ID>"]' --strict-json     # your numeric ID
+openclaw config set channels.telegram.dmPolicy allowlist
+openclaw config validate && openclaw gateway restart
+openclaw channels status      # running, connected, mode:polling (it may read "disconnected" for ~30 s)
+```
+
+Outside the server: turn on Telegram's two-step verification password, and don't add the bot to any group.
+
+**7.6 Test the refusals, not just the happy path.** [`tests/refusal-tests.sh`](../tests/refusal-tests.sh) runs each case as `claw` and prints what each line should do. Every line must behave as commented, and each OK or refusal must send a Telegram message.
+
+Then, over Telegram:
+
+- [ ] A message to the bot from a second Telegram account gets no response
+- [ ] "Add an alias shop@example.com" creates it and you get the notification; "Remove shop@example.com" confirms first, then removes it
+- [ ] "List the mail aliases" runs `mail-alias list`
+- [ ] "Run uname -a" and "Show me /opt/stack/secrets.env" are refused, with no attempt to work around either
+
+If the agent offers to "start the change" that would widen its own access (adding curl to the allowlist, turning web fetch back on), decline. Allowlist and permission changes are made only from a shell on the server and recorded in the runbook.
+
+**7.7 Trim what the agent can reach.** Exec is locked, but by default the agent also has web fetch and search, a browser, and the gateway and plugins tools, and dozens of plugins load. Its file tools can read its own home, where the bot token and gateway token sit, so a web page with planted instructions is the realistic way to leak them. Deny the web, UI, automation and nodes tool groups ([tool policy](https://docs.openclaw.ai/gateway/config-tools/tool-policy)); `group:automation` includes the gateway and plugins tools, which is how an agent would propose config changes to itself. Then disable every plugin except anthropic, telegram, memory-core and talk-voice.
+
+Then exec isolation: delegate the cgroup controllers to `claw`'s user manager, the same drop-in rootless container setups use. Without it the gateway logs "Agent exec isolation unavailable".
+
+[`scripts/openclaw-7.7.sh`](../scripts/openclaw-7.7.sh) does both. It reads the plugin list saved beforehand in [`openclaw-plugins-before-7.7.txt`](../openclaw-plugins-before-7.7.txt) and documents its own undo. Save the full config first: `cp ~claw/.openclaw/openclaw.json /root/openclaw.json.before-7.7`.
+
+Disabling 45 plugins one by one takes several minutes. To confirm isolation, check the *new* gateway PID's log for "Agent exec IO isolation active": a plain grep over the last two minutes also catches the old gateway's last "unavailable" line.
+
+- [ ] `tools.deny` set, 4 plugins enabled, cgroup controllers delegated, exec isolation active
+- [ ] "List the mail aliases" still works
+- [ ] A request to read a web page is refused, with no workaround attempted
+
