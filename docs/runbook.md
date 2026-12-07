@@ -86,3 +86,101 @@ NTP must show as synchronized, because Mailcow's two-factor codes depend on accu
 - [ ] Both PTRs return `mx.example.com`
 - [ ] Snapshot taken
 
+## Phase 1 — Base OS hardening
+
+The host gets a hostname, swap, key-only SSH, automatic security updates, and a firewall that leaves Docker's rules alone. Keep your current SSH session open until 1.3's check passes in a second window.
+
+**1.1 Hostname.**
+
+```bash
+hostnamectl set-hostname srv.example.com
+echo "192.0.2.10 srv.example.com srv" >> /etc/hosts
+```
+
+Cloud images run cloud-init, which can rewrite `/etc/hosts` and reset the hostname at every boot. This tells it to leave both alone; the 2.3 reboot test confirms it held.
+
+```bash
+[ -d /etc/cloud/cloud.cfg.d ] && cat > /etc/cloud/cloud.cfg.d/99-stack.cfg <<'EOF'
+preserve_hostname: true
+manage_etc_hosts: false
+EOF
+hostname -f      # expect srv.example.com
+```
+
+**1.2 Swap.** VPS images often ship with none, and Mailcow wants at least 1 GiB.
+
+```bash
+fallocate -l 4G /swapfile && chmod 600 /swapfile
+mkswap /swapfile && swapon /swapfile
+echo '/swapfile none swap sw 0 0' >> /etc/fstab
+echo 'vm.swappiness=10' > /etc/sysctl.d/90-swap.conf && sysctl --system
+```
+
+**1.3 SSH: keys only.** Make sure your public key is in `~/.ssh/authorized_keys` for your sudo user first.
+
+```bash
+cat > /etc/ssh/sshd_config.d/10-hardening.conf <<'EOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+EOF
+sshd -t && systemctl reload ssh
+```
+
+From a *second* terminal, log in with your key and run `sudo -v`. Close the first session only once that works.
+
+**1.4 Automatic security updates.**
+
+```bash
+apt install -y unattended-upgrades apt-listchanges
+dpkg-reconfigure -plow unattended-upgrades
+```
+
+**1.5 Firewall that leaves Docker alone.** Debian's stock `/etc/nftables.conf` starts with `flush ruleset`, and its service runs the same flush on stop. Either one wipes the rules Docker writes for Mailcow, and mail silently stops. This config manages only its own table. Port 53 opens to the secondaries' addresses in Phase 3.
+
+```bash
+apt install -y nftables   # some cloud images don't include it
+cat > /etc/nftables.conf <<'EOF'
+#!/usr/sbin/nft -f
+# Manages ONLY table inet host. Never add "flush ruleset": it deletes Docker's rules.
+table inet host
+delete table inet host
+include "/etc/nftables.d/*.nft"
+table inet host {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    ct state established,related accept
+    ct state invalid drop
+    iif lo accept
+    meta l4proto { icmp, ipv6-icmp } accept
+    tcp dport 22 accept
+    tcp dport { 80, 443 } accept   # Caddy runs on the host, not in Docker
+    ip  saddr @dns_xfr4 meta l4proto { tcp, udp } th dport 53 accept
+    ip6 saddr @dns_xfr6 meta l4proto { tcp, udp } th dport 53 accept
+  }
+}
+EOF
+mkdir -p /etc/nftables.d
+cat > /etc/nftables.d/00-sets.nft <<'EOF'
+table inet host {
+  set dns_xfr4 { type ipv4_addr; flags interval; }
+  set dns_xfr6 { type ipv6_addr; flags interval; }
+}
+EOF
+mkdir -p /etc/systemd/system/nftables.service.d
+cat > /etc/systemd/system/nftables.service.d/override.conf <<'EOF'
+[Service]
+ExecStop=
+ExecStop=/usr/sbin/nft delete table inet host
+EOF
+systemctl daemon-reload && systemctl enable --now nftables
+nft list table inet host
+```
+
+Mail ports need no rules here; 80 and 443 do, because Caddy runs directly on the host. Docker publishes the mail ports through the forward chain, so input rules don't apply to them. Mailcow's own netfilter container handles brute-force bans on those ports.
+
+- [ ] Key login works from a fresh session; password login is refused
+- [ ] `swapon --show` lists 4G
+- [ ] `nft list ruleset` shows table `inet host` with the input chain
+- [ ] Snapshot: "hardened base"
+
