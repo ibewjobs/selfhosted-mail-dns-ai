@@ -377,3 +377,110 @@ ss -tlnp | grep 8201                              # must show 127.0.0.1:8201, ne
 - [ ] The site loads with a valid certificate, and `http://` redirects to it
 - [ ] `curl -m5 http://192.0.2.10:8201` from another machine fails (the app isn't exposed directly)
 
+## Phase 4 — Secondaries and NS delegation
+
+The secondaries start pulling from the new primary, and only then does the registrar delegation change. If the domains already have live DNS elsewhere, keep the content identical until the delegation has settled.
+
+**4.0 Preflight: DS records and serials.** For each domain, print the nameservers the registry delegates to, whether the parent zone holds a DS record, and every server's SOA serial.
+
+```bash
+set -a; . /opt/stack/site.env; set +a
+for d in $MAIL_DOMAINS; do
+  P=$(dig +short NS "${d##*.}." | head -1)                       # a registry server for the TLD
+  NS=$(dig +norec +noall +authority NS "$d" @"$P" | awk '{print $5}' | sort)
+  echo "== $d"
+  echo "   registry NS : $(echo $NS)"
+  echo "   DS at parent: $(dig +norec +short DS "$d" @"$P" | grep -c .)"
+  echo "   new primary : $(dig +short SOA "$d" @127.0.0.1 | awk '{print $3}')"
+  for ns in $NS; do
+    printf '   %-22s serial %-12s sigs %s\n' "$ns" \
+      "$(dig +short +time=3 +tries=1 SOA "$d" @"$ns" | awk '{print $3}')" \
+      "$(dig +dnssec +time=3 +tries=1 SOA "$d" @"$ns" | grep -c RRSIG)"
+  done
+done
+```
+
+A DS count above 0 stops the phase. It means the registrar publishes DNSSEC for a zone the new primary serves unsigned, and validating resolvers will treat the domain as broken, MX included. Remove the DS at the registrar first, wait out its TTL (a day for .com), and rerun until it shows 0.
+
+**4.1 Fix TTLs and SOA timers.** [`scripts/set-ttls.py`](../scripts/set-ttls.py) applies the table below through the API, one PATCH per zone, so each zone's serial bumps once. It prints every change as a dry run first.
+
+| Record | TTL (seconds) | Why |
+| --- | --- | --- |
+| NS | 86400 | Almost never changes |
+| SPF, DKIM, DMARC (TXT) | 3600 | Every receiving server looks these up for every message claiming your domains |
+| Other A / AAAA | 3600 |  |
+| MX and client-facing mail hosts | 300 until a week after mail cutover, then 3600 | Keeps Phase 6 quick to reverse |
+| SOA | `refresh 3600, retry 600, expire 1209600, minimum 3600` | A two-week expire means the secondaries keep answering for two weeks if this VPS dies |
+
+```bash
+set -a; . /opt/stack/site.env; set +a
+/opt/stack/scripts/set-ttls.py $MAIL_DOMAINS            # dry run: read every line
+/opt/stack/scripts/set-ttls.py --apply $MAIL_DOMAINS    # then write it
+dig +noall +answer SOA example.com @127.0.0.1            # new timers, new serial
+```
+
+Low TTLs are the usual cause of high query counts on a handful of mail domains. Spam that forges your domains is the other: each receiving server checks your SPF, DKIM and DMARC records.
+
+**4.2 BuddyNS.** In the BuddyBoard, add each zone with primary `192.0.2.10` and press SyncNOW. The transfer shows in `journalctl -u pdns` as `AXFR-out zone '<domain>', client '<address>', transfer initiated`. The free tier allows 10 zones, and its sync interval is most of a day, so press SyncNOW after every change you need out quickly. Changing a zone's primary resubmits it: the BuddyBoard shows INACTIVE and "serial: None" for several minutes, but BuddyNS keeps serving its previous copy meanwhile. "Master declares BuddyNS: No response" in the panel is expected for a hidden primary.
+
+**4.3 OVH, and optionally Puck.** Both are optional extra operators. To add one later without downtime: add the domain in its panel (OVH asks for an `ownercheck` TXT record, which goes in PowerDNS), list its transfer host in `secondaries.txt` marked `notify`, rerun the script, then add its name to the zone's NS records and at the registrar. Puck is run by one person, approves accounts by hand, and has had week-long outages.
+
+**4.4 The NS set.** These are the only names that go in the zones' NS records and at the registrar. The VPS isn't one of them: that's what *hidden* means.
+
+| NS name | Operator |
+| --- | --- |
+| b.ns.buddyns.com, c.ns.buddyns.com | BuddyNS |
+| ns2.he.net, ns3.he.net | Hurricane Electric |
+
+Resolvers favor whichever server answers fastest, so traffic won't split evenly. The TTL changes in 4.1 do more for your BuddyNS quota than spreading the load does.
+
+**4.5 Write the NS set into each zone.**
+
+```bash
+for d in $MAIL_DOMAINS; do
+  pdnsutil replace-rrset "$d" @ NS 86400 b.ns.buddyns.com. c.ns.buddyns.com. ns2.he.net. ns3.he.net.
+  pdnsutil increase-serial "$d"
+done
+```
+
+Then press SyncNOW in the BuddyBoard and wait until BuddyNS serves the new serial.
+
+**4.6 Change the delegation, then add HE.** Hurricane Electric won't create a secondary zone until the domain is already delegated to one of its servers (or a `dnshenet-key` TXT record it asks for is published at the current DNS host). So the order is fixed:
+
+1. At the registrar, set custom nameservers to the four 4.4 names.
+2. Once the registry shows them, go to dns.he.net → *Add a new slave*, enter the domain, and enter **both** masters: `192.0.2.10,2001:db8::10`. Until you do, HE refuses the queries and resolvers try the next nameserver.
+3. Repeat for each domain.
+
+Every HE slave zone needs both master addresses. PowerDNS sends NOTIFY from IPv4; a zone listing only the IPv6 master refuses the NOTIFY (`Received unsuccessful notification report … Query Refused` in `journalctl -u pdns`) and updates only on HE's hourly refresh.
+
+**4.7 Verify, then wait 48 hours.** `.com` and `.net` delegations carry a two-day TTL, so change nothing on the old DNS host or here during that time unless it's urgent; if it is, change both.
+
+```bash
+set -a; . /opt/stack/site.env; set +a
+for d in $MAIL_DOMAINS; do
+  P=$(dig +short NS "${d##*.}." | head -1)
+  NS=$(dig +norec +noall +authority NS "$d" @"$P" | awk '{print $5}' | sort)
+  echo "== $d  primary $(dig +short SOA "$d" @127.0.0.1 | awk '{print $3}')  registry: $(echo $NS)"
+  for ns in $NS; do echo "   $ns $(dig +short +time=3 SOA "$d" @"$ns" | awk '{print $3}')"; done
+done   # every server shows the primary's serial
+```
+
+Run each domain through [Zonemaster](https://zonemaster.net) as an independent check. Expect a warning that the SOA mname has no address record until you add `srv` A and AAAA, and notices that refresh 3600 and retry 600 are below its suggestions (on purpose, so HE picks up changes quickly).
+
+If a secondary stays on an old serial after a change, `pdns_control notify <domain>` sends the NOTIFY again; BuddyNS needs SyncNOW. PowerDNS doesn't log successful automatic notifies, only failures and operator requests, so a quiet journal doesn't mean nothing was sent. HE typically picks up a NOTIFY-driven change within 5–10 minutes.
+
+**4.8 DNSSEC: later, behind a gate.** If any secondary drops the signatures, validating resolvers will treat your domains as broken, MX included. Wait until DNS has run cleanly for two weeks. Then:
+
+```bash
+pdnsutil secure-zone example.com && pdnsutil increase-serial example.com
+# after the secondaries refresh, every NS must return signatures:
+for ns in $(dig +short NS example.com); do echo "$ns $(dig +dnssec SOA example.com @$ns | grep -c RRSIG)"; done
+```
+
+Submit the DS record from `pdnsutil show-zone example.com` to the registrar only if every line shows at least 1. To back out, remove the DS at the registrar first, wait out its TTL, then run `pdnsutil disable-dnssec`.
+
+- [ ] Every secondary shows the primary's serial
+- [ ] The registry shows the new NS set for every domain
+- [ ] Zonemaster has no errors
+- [ ] 48 hours passed since the last delegation change
+
