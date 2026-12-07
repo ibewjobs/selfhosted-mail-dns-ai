@@ -1,0 +1,3 @@
+mx.example.com, autodiscover.example.com, autoconfig.example.com, autodiscover.example.net, autoconfig.example.net, autodiscover.example.org, autoconfig.example.org {
+	reverse_proxy 127.0.0.1:8080
+}

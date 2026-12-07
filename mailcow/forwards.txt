@@ -1,0 +1,3 @@
+# mailbox                     forward a copy to (a Sieve prefilter; the mailbox keeps its copy)
+billing@example.org           you@example.com
+office@example.net            someone@outside.example

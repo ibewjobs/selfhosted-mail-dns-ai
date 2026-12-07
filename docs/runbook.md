@@ -620,3 +620,100 @@ for p in 993 465; do openssl s_client -connect mx.example.com:$p -servername mx.
 - [ ] mail-tester 9/10 or better; Gmail shows SPF, DKIM and DMARC PASS
 - [ ] `/var/log/stack-cert-sync.log` appears within an hour
 
+## Phase 6 — Accounts and mail go-live
+
+Accounts are listed in plain files, created through the API, and only then do the MX records point here. The files in [`mailcow/`](../mailcow/) are examples of the format.
+
+**6.1 The account list.** Decide for each address whether it's a real mailbox (something logs into it: you, a device, another person) or an alias (it only forwards). An address that should keep a copy *and* forward is a mailbox with a Sieve filter, because Mailcow won't put an alias on an address that's already a mailbox: it answers "Task completed" and saves nothing.
+
+| File | Line format |
+| --- | --- |
+| `mailboxes.txt` | `address` |
+| `aliases.txt` | `address  goto` |
+| `forwards.txt` | `mailbox  forward-a-copy-to` |
+
+**6.2 Create the mailboxes, aliases and forwards.**
+
+```bash
+set -a; . /opt/stack/site.env; . /opt/stack/secrets.env; set +a
+mc() { curl -s --resolve "$MAIL_HOST:443:127.0.0.1" -H "X-API-Key: $MAILCOW_API_KEY" -H 'Content-Type: application/json' "https://$MAIL_HOST/api/v1/$1" "${@:2}"; }
+grep -vE '^\s*(#|$)' /opt/stack/mailcow/mailboxes.txt | while read -r addr; do
+  pw=$(openssl rand -base64 24)
+  mc add/mailbox -d "$(jq -nc --arg l "${addr%@*}" --arg d "${addr#*@}" --arg p "$pw" \
+    '{local_part:$l, domain:$d, password:$p, password2:$p, quota:"1024", active:"1"}')" | jq -c '..|.msg? // empty'
+done
+grep -vE '^\s*(#|$)' /opt/stack/mailcow/aliases.txt | while read -r addr goto; do
+  mc add/alias -d "$(jq -nc --arg a "$addr" --arg g "$goto" '{address:$a, goto:$g, active:"1"}')" | jq -c '..|.msg? // empty'
+done
+fwd() {   # mailbox, forward-to; skips mail Mailcow marked as spam
+  local s
+  s=$(printf 'require ["copy"];\nif not anyof (header :contains "X-Spam-Flag" "YES", header :is "X-Spam" "Yes") {\n  redirect :copy "%s";\n}\n' "$2")
+  mc add/filter -d "$(jq -nc --arg u "$1" --arg s "$s" \
+    '{active:"1", username:$u, filter_type:"prefilter", script_desc:"keep a copy and forward", script_data:$s}')" | jq -c '..|.msg? // empty'
+}
+grep -vE '^\s*(#|$)' /opt/stack/mailcow/forwards.txt | while read -r mbox target; do echo "== $mbox"; fwd "$mbox" "$target"; done
+```
+
+A forward to an outside provider can fail that provider's SPF checks for mail from other senders and land in spam or bounce, which is why the mailbox keeps a copy.
+
+Make sure `postmaster@` and `abuse@` exist on every domain:
+
+```bash
+for d in $MAIL_DOMAINS; do for r in postmaster abuse; do
+  mc add/alias -d "$(jq -nc --arg a "$r@$d" --arg g "$PRIMARY_MAILBOX" '{address:$a, goto:$g, active:"1"}')" | jq -c '..|.msg? // empty'
+done; done
+```
+
+**6.3 Point mail here.** With 300-second TTLs in place, publish MX, autodiscover, SRV and DMARC in one pass. A domain's `_report._dmarc` record in the primary domain lets the primary domain's `dmarc@` address receive the other domains' reports; without it many receivers won't send them.
+
+```bash
+set -a; . /opt/stack/site.env; set +a
+for d in $MAIL_DOMAINS; do
+  pdnsutil replace-rrset "$d" @ MX 300 "10 $MAIL_HOST."
+  for n in autodiscover autoconfig; do
+    pdnsutil delete-rrset "$d" "$n" A          # a CNAME can't share the name
+    pdnsutil replace-rrset "$d" "$n" CNAME 3600 "$MAIL_HOST."
+  done
+  pdnsutil replace-rrset "$d" _autodiscover._tcp SRV 3600 "0 1 443 $MAIL_HOST."
+  pdnsutil replace-rrset "$d" _dmarc TXT 3600 "\"v=DMARC1; p=quarantine; rua=mailto:dmarc@$PRIMARY_DOMAIN\""
+  [ "$d" = "$PRIMARY_DOMAIN" ] || pdnsutil replace-rrset "$PRIMARY_DOMAIN" "$d._report._dmarc" TXT 3600 '"v=DMARC1"'
+  pdnsutil increase-serial "$d"
+done
+pdnsutil increase-serial "$PRIMARY_DOMAIN"
+for d in $MAIL_DOMAINS; do pdns_control notify "$d"; done
+```
+
+Press SyncNOW in the BuddyBoard right away; without it BuddyNS can serve the old MX for up to a day. Once every nameserver serves the new serials, put the autodiscover names in front of Mailcow:
+
+```bash
+names="$MAIL_HOST"
+for d in $MAIL_DOMAINS; do names="$names, autodiscover.$d, autoconfig.$d"; done
+printf '%s {\n\treverse_proxy 127.0.0.1:8080\n}\n' "$names" > /opt/stack/caddy/sites/mailcow.caddy
+caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
+```
+
+`https://autodiscover.<domain>/` answering `404` is correct: TLS works, and Mailcow serves only the `/autodiscover/` and `/mail/config-v1.1.xml` paths.
+
+How the mail-policy records evolve:
+
+| Record | At go-live | Once DMARC reports are clean |
+| --- | --- | --- |
+| `@` TXT (SPF) | `v=spf1 ip4:192.0.2.10 ip6:2001:db8::10 ~all` | `~all` becomes `-all` |
+| `_dmarc` TXT | `p=quarantine; rua=mailto:dmarc@example.com` | `p=reject` |
+| MX TTL | 300 | 3600, a week after go-live |
+
+**6.4 Clients.** Point every client at the one hostname. In Outlook, remove and re-add the account rather than editing it, which also clears any cached certificate exception.
+
+| Setting | Value |
+| --- | --- |
+| Incoming (IMAP) | `mx.example.com`, port 993, SSL/TLS |
+| Outgoing (SMTP) | `mx.example.com`, port 465, SSL/TLS (or 587, STARTTLS) |
+| Username | the full email address |
+
+With autodiscover live, Android mail apps may offer Exchange ActiveSync: use server `mx.example.com` (not the bare domain), port 443. If a client can't log in, test the password from the server with `curl -s imaps://mx.example.com/ -u <address>` (it lists the folders when the password is right), and check `mc get/fail2ban | jq '.active_bans'`, since repeated failures from a phone get its IP banned.
+
+- [ ] Alias and mailbox counts in Mailcow match the files
+- [ ] A message from Gmail to an alias on each domain arrives
+- [ ] Clients open with no certificate prompt
+- [ ] A week later: raise the MX TTLs to 3600
+

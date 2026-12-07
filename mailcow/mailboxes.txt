@@ -1,0 +1,4 @@
+# mailboxes to create (runbook 6.1): addresses something logs into
+# you@example.com and scanner@example.com are created by hand in 5.5
+office@example.net
+billing@example.org

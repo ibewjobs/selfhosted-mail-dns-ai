@@ -1,0 +1,5 @@
+# address                     goto: forward-only addresses
+shop@example.com              you@example.com
+newsletters@example.com       you@example.com
+travel@example.com            you@example.com
+info@example.net              office@example.net
