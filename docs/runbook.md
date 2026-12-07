@@ -484,3 +484,139 @@ Submit the DS record from `pdnsutil show-zone example.com` to the registrar only
 - [ ] Zonemaster has no errors
 - [ ] 48 hours passed since the last delegation change
 
+## Phase 5 — Mailcow
+
+Mailcow goes up at `mx.example.com` with every domain, DKIM keys and the supporting DNS records. It's fully testable before any MX record changes, because `mx.` is a name only this server answers to. Mailcow needs at least 6 GiB of RAM plus 1 GiB of swap ([requirements](https://docs.mailcow.email/getstarted/prerequisite-system/)).
+
+**5.1 Install** ([install guide](https://docs.mailcow.email/getstarted/install/)).
+
+```bash
+cd /opt && umask 0022
+git clone https://github.com/mailcow/mailcow-dockerized && cd mailcow-dockerized
+./generate_config.sh        # hostname: mx.example.com
+```
+
+Don't start the stack yet. Out of the box Mailcow's web server binds ports 80 and 443, which Caddy already holds; 5.2 moves it to localhost first.
+
+`generate_config.sh` offers to add IPv6 settings to `/etc/docker/daemon.json`: back the file up first, answer Y, then confirm the 2.1 log settings survived. Docker restarts, so every container drops for a few seconds. It may also report that your provider's network is blocked from Spamhaus's free public lookups; see `SPAMHAUS_DQS_KEY` below.
+
+**5.2 Settings.** Edit `mailcow.conf`, then record each changed line in [`mailcow/overrides.md`](../mailcow/overrides.md).
+
+| Setting | Value | Effect |
+| --- | --- | --- |
+| `HTTP_BIND` / `HTTP_PORT` | `127.0.0.1` / `8080` | Mailcow's web server listens only on localhost; Caddy sits in front ([reverse proxy docs](https://docs.mailcow.email/post_installation/reverse-proxy/r_p/)) |
+| `HTTPS_BIND` / `HTTPS_PORT` | `127.0.0.1` / `8443` | Same |
+| `HTTP_REDIRECT` | `n` | `y` makes Mailcow redirect Caddy's plain-HTTP requests back to the same HTTPS address in an endless loop; Caddy already redirects browsers |
+| `SKIP_LETS_ENCRYPT` | `y` | Caddy issues the certificate. Mailcow's own client must be off behind Caddy ([Caddy guide](https://docs.mailcow.email/post_installation/reverse-proxy/r_p-caddy2/)) |
+| `API_KEY` | `openssl rand -hex 24`; also put it in `secrets.env` | Read-write API key for the Phase 7 wrapper |
+| `API_ALLOW_FROM` | `172.22.1.1,127.0.0.1,::1` | The API only answers calls from this server. 172.22.1.1 is the Mailcow network's gateway |
+| `ENABLE_IPV6` | default, or `false` if 0.4 couldn't set the IPv6 PTR | Never send over IPv6 without a PTR |
+
+```bash
+cd /opt/mailcow-dockerized
+cp -a mailcow.conf /root/mailcow.conf.orig
+KEY=$(openssl rand -hex 24)
+sed -i -E \
+  -e 's|^HTTP_PORT=.*|HTTP_PORT=8080|' \
+  -e 's|^HTTP_BIND=.*|HTTP_BIND=127.0.0.1|' \
+  -e 's|^HTTPS_PORT=.*|HTTPS_PORT=8443|' \
+  -e 's|^HTTPS_BIND=.*|HTTPS_BIND=127.0.0.1|' \
+  -e 's|^HTTP_REDIRECT=.*|HTTP_REDIRECT=n|' \
+  -e 's|^SKIP_LETS_ENCRYPT=.*|SKIP_LETS_ENCRYPT=y|' \
+  -e "s|^#?API_KEY=.*|API_KEY=$KEY|" \
+  -e 's|^#?API_ALLOW_FROM=.*|API_ALLOW_FROM=172.22.1.1,127.0.0.1,::1|' \
+  mailcow.conf
+sed -i "s|^MAILCOW_API_KEY=.*|MAILCOW_API_KEY=$KEY|" /opt/stack/secrets.env; unset KEY
+diff /root/mailcow.conf.orig mailcow.conf     # the key shows here: don't paste it anywhere
+```
+
+Also set `SPAMHAUS_DQS_KEY` from a free Spamhaus Data Query Service account. Spamhaus doesn't answer public-resolver lookups from many hosting networks, so without the key Mailcow can't check incoming mail against its blocklists. Set it without echoing it or leaving it in shell history:
+
+```bash
+cd /opt/mailcow-dockerized
+read -rsp 'DQS key: ' K; echo
+if grep -q '^SPAMHAUS_DQS_KEY=' mailcow.conf; then sed -i "s|^SPAMHAUS_DQS_KEY=.*|SPAMHAUS_DQS_KEY=$K|" mailcow.conf; else echo "SPAMHAUS_DQS_KEY=$K" >> mailcow.conf; fi
+unset K
+```
+
+**5.3 Certificate: Caddy issues, a script copies.** One certificate, for `mx.example.com`, serves IMAP and SMTP for every domain. That's why every client uses that one hostname: there's no per-domain certificate to fall back on. Caddy gets it, and an hourly script, [`scripts/mailcow-cert-sync.sh`](../scripts/mailcow-cert-sync.sh), copies it into Mailcow and restarts the mail services whenever it changes.
+
+```bash
+set -a; . /opt/stack/site.env; set +a
+printf '%s {\n\treverse_proxy 127.0.0.1:8080\n}\n' "$MAIL_HOST" > /opt/stack/caddy/sites/mailcow.caddy
+caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
+chmod 700 /opt/stack/scripts/mailcow-cert-sync.sh
+apt install -y --no-install-recommends cron && systemctl enable --now cron
+echo '17 * * * * root /opt/stack/scripts/mailcow-cert-sync.sh >> /var/log/stack-cert-sync.log 2>&1' > /etc/cron.d/mailcow-cert-sync
+cd /opt/mailcow-dockerized
+docker compose pull && docker compose up -d
+/opt/stack/scripts/mailcow-cert-sync.sh     # copies the certificate in right away
+```
+
+Check `systemctl is-active cron`. If `/var/log/stack-cert-sync.log` doesn't exist an hour after setup, cron isn't firing, and the certificate will silently expire inside Mailcow three months later. Install cron with `--no-install-recommends`: a plain install pulls in exim4 as a recommended package, and exim listens on port 25 on localhost, which can stop Mailcow's postfix from binding after a reboot.
+
+**5.4 Lock down the admin login.** Go to `https://mx.example.com/admin`. Change the default admin password at once (System → Configuration → Access, Administrators tab), then turn on two-factor login on the same page. If the login is ever lost, `./helper-scripts/mailcow-reset-admin.sh` sets a random password and clears two-factor.
+
+**5.5 Domains, mailboxes and DKIM.** Add every domain under *E-Mail → Configuration → Domains*. Mailcow creates a 2048-bit DKIM key with selector `dkim` for each. Then create your primary mailbox, a mailbox for any device that sends mail (for example `scanner@example.com`, with a long random password), and `dmarc@example.com` as an alias to your primary mailbox. Watch the domain quota: two 20 GiB mailboxes use up a 40 GiB domain total, and later mailbox creation then fails with `mailbox_quota_left_exceeded`.
+
+Check through the API from the server:
+
+```bash
+set -a; . /opt/stack/site.env; . /opt/stack/secrets.env; set +a
+mc() { curl -s --resolve "$MAIL_HOST:443:127.0.0.1" -H "X-API-Key: $MAILCOW_API_KEY" "https://$MAIL_HOST/api/v1/$1"; }
+mc get/domain/all  | jq -r '.[].domain_name'
+mc get/mailbox/all | jq -r '.[].username'
+for d in $MAIL_DOMAINS; do echo "$d  $(mc get/dkim/$d | jq -r '"\(.dkim_selector) \(.length)"')"; done
+```
+
+**5.6 Publish DKIM and SPF.** DKIM keys are split into 250-character strings, because DNS strings are limited to 255 bytes. If an apex TXT rrset also holds verification records, use `add-record` rather than `replace-rrset`, or they're erased.
+
+```bash
+set -a; . /opt/stack/site.env; . /opt/stack/secrets.env; set +a
+mc() { curl -s --resolve "$MAIL_HOST:443:127.0.0.1" -H "X-API-Key: $MAILCOW_API_KEY" "https://$MAIL_HOST/api/v1/$1"; }
+split255() { fold -w 250 | sed 's/.*/"&"/' | paste -sd' ' -; }
+for d in $MAIL_DOMAINS; do
+  pdnsutil replace-rrset "$d" dkim._domainkey TXT 3600 "$(mc "get/dkim/$d" | jq -r .dkim_txt | split255)"
+  pdnsutil replace-rrset "$d" @ TXT 3600 "\"v=spf1 ip4:$IPV4 ip6:$IPV6 ~all\""
+  pdnsutil increase-serial "$d"
+done
+pdnsutil replace-rrset "$PRIMARY_DOMAIN" mx TXT 3600 '"v=spf1 a -all"'   # SPF for the HELO name
+pdnsutil increase-serial "$PRIMARY_DOMAIN"
+```
+
+Without the `mx` TXT record, mail-tester reports `SPF_HELO_NONE`. Mailcow's *DNS* button beside each domain downloads the records Mailcow expects; compare it with what `dig` returns from the secondaries.
+
+**5.7 New-server reputation.** A brand-new server and domain pass every authentication check and still land in spam: Gmail and Outlook.com both junk a sender with no history. That's reputation, which builds with steady wanted mail, recipients marking it not spam, and replies.
+
+- Prefer IPv4 for direct sending, because Gmail is stricter over IPv6:
+
+  ```bash
+  cd /opt/mailcow-dockerized
+  echo 'smtp_address_preference = ipv4' >> data/conf/postfix/extra.cf
+  docker compose restart postfix-mailcow
+  docker compose exec postfix-mailcow postconf smtp_address_preference        # ipv4, once the container is Up
+  ```
+
+  A warning that the line is "overriding earlier entry" is expected: Mailcow appends `extra.cf` after its defaults.
+
+- If Outlook.com rejects with `550 5.7.1 S3150` ("part of their network is on our block list"), your provider's range is blocked. Request delisting at sender.office.com, then a ticket at olcsupport.office.com if that fails (reply to the automated refusal asking for manual review), and sign up for SNDS and JMRP.
+- Meanwhile, a relay such as Brevo's free tier can carry mail for a domain that must deliver now: a Mailcow sender-dependent transport to `smtp-relay.brevo.com:587`, assigned per domain. Publish Brevo's verification records with `pdnsutil add-record` (never `replace-rrset` at the apex, which holds SPF). Brevo uses its own bounce address, so DMARC passes on your DKIM signature and SPF needs no include. A relay can read what passes through it, and Brevo's free plan adds open tracking and rewrites links, so keep sign-in mail code-based rather than link-based.
+
+**5.8 Prove it works before any cutover.**
+
+```bash
+# certificate: mx. must be in the SAN list, on both IMAP and submission
+for p in 993 465; do openssl s_client -connect mx.example.com:$p -servername mx.example.com </dev/null 2>/dev/null \
+  | openssl x509 -noout -ext subjectAltName; done
+```
+
+1. Log in to a test mailbox in SOGo (`https://mx.example.com/SOGo`) and send to the address [mail-tester.com](https://www.mail-tester.com) gives you. Aim for 9/10 or better, with SPF, DKIM, DMARC and rDNS all passing.
+2. Send to a Gmail address. In Gmail's *Show original*, SPF, DKIM and DMARC should each say PASS.
+3. Point any scanner or printer at `mx.example.com`, port 587, STARTTLS. Test against an outside address: mail to your own domains stays inside Mailcow from 5.5 on.
+4. Check `192.0.2.10` on a multi-blocklist checker. UCEPROTECT level 3 lists whole provider ranges and can be ignored; Spamhaus listings can't.
+
+- [ ] Admin password changed and two-factor login on
+- [ ] Certificate on 993 and 465 covers `mx.example.com`
+- [ ] mail-tester 9/10 or better; Gmail shows SPF, DKIM and DMARC PASS
+- [ ] `/var/log/stack-cert-sync.log` appears within an hour
+
