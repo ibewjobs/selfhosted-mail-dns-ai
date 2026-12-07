@@ -1,0 +1,4 @@
+# A Python app in Docker, published on 127.0.0.1:8201 only (runbook 3b.3)
+app.example.org {
+	reverse_proxy 127.0.0.1:8201
+}

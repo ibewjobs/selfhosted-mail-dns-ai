@@ -332,3 +332,48 @@ pdnsutil set-kind example.com primary && pdnsutil set-meta example.com SOA-EDIT-
 - [ ] `curl -s -H "X-API-Key: $PDNS_API_KEY" http://127.0.0.1:8081/api/v1/servers/localhost/zones | jq length` returns the number of zones
 - [ ] From another machine, `dig @192.0.2.10 example.com SOA` times out (the firewall is doing its job)
 
+## Phase 3b — Caddy and websites
+
+Caddy owns ports 80 and 443 and sends each hostname to whatever serves it: a Python app, a PHP site, a static folder, and, from Phase 5, Mailcow's web interface. It obtains and renews every certificate itself. Each site is one Compose stack plus one small Caddy file.
+
+| Port range on 127.0.0.1 | Used for |
+| --- | --- |
+| 8080 / 8443 | Mailcow's web interface (Phase 5) |
+| 8101–8199 | PHP sites |
+| 8201–8299 | Python apps |
+
+**3b.1 Install Caddy** from Caddy's own repository, which tracks current releases.
+
+```bash
+apt install -y debian-keyring debian-archive-keyring apt-transport-https gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
+apt update && apt install -y caddy
+mkdir -p /opt/stack/caddy/sites /opt/stack/sites
+cp caddy/Caddyfile /opt/stack/caddy/Caddyfile     # from this repository; set your ACME email
+echo 'import /opt/stack/caddy/Caddyfile' > /etc/caddy/Caddyfile
+```
+
+**3b.2 A site.** Rehearse with a placeholder before any app exists. Once the name resolves on every nameserver, Caddy gets its certificate on the first request:
+
+```bash
+printf 'www.example.org {\n\trespond "Coming soon" 200\n}\n' > /opt/stack/caddy/sites/www.caddy
+caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
+```
+
+**3b.3 An app behind Caddy.** The pattern every app follows (see [`caddy/sites/app.caddy`](../caddy/sites/app.caddy)):
+
+- the app's container publishes **only** on `127.0.0.1:<port>`, never `0.0.0.0`;
+- settings and secrets live in the app's own `.env` (mode 600), which its `.gitignore` keeps out of the stack repo;
+- the database container publishes no port at all;
+- the app exposes a health endpoint, and Caddy is pointed at it only once that endpoint passes.
+
+```bash
+curl -s http://127.0.0.1:8201/healthz; echo      # the app answers locally first
+caddy validate --config /etc/caddy/Caddyfile && systemctl reload caddy
+ss -tlnp | grep 8201                              # must show 127.0.0.1:8201, never 0.0.0.0
+```
+
+- [ ] The site loads with a valid certificate, and `http://` redirects to it
+- [ ] `curl -m5 http://192.0.2.10:8201` from another machine fails (the app isn't exposed directly)
+

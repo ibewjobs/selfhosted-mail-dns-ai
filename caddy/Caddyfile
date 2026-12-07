@@ -1,0 +1,4 @@
+{
+	email admin@example.com
+}
+import /opt/stack/caddy/sites/*.caddy
