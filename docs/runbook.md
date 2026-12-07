@@ -184,3 +184,65 @@ Mail ports need no rules here; 80 and 443 do, because Caddy runs directly on the
 - [ ] `nft list ruleset` shows table `inet host` with the input chain
 - [ ] Snapshot: "hardened base"
 
+## Phase 2 — Docker and the stack folder
+
+Everything you configure lives in one git repo at `/opt/stack`, with secrets kept out of git. Rebuilding on new hardware then means cloning the repo, restoring the secrets file and the backups, and working through this runbook again.
+
+**2.1 Docker.** Mailcow wants Docker's own packages, not Debian's.
+
+```bash
+apt install -y git openssl curl gawk coreutils grep jq
+curl -sSL https://get.docker.com/ | CHANNEL=stable sh
+systemctl enable --now docker
+cat > /etc/docker/daemon.json <<'EOF'
+{ "log-driver": "json-file", "log-opts": { "max-size": "20m", "max-file": "5" } }
+EOF
+systemctl restart docker
+docker compose version
+```
+
+**2.2 The stack repo.** Copy `site.env.example` and `secrets.env.example` from this repository and fill them in.
+
+```bash
+mkdir -p /opt/stack/{bin,pdns,scripts,mailcow,zones} && cd /opt/stack && git init
+git config user.name stack && git config user.email root@localhost
+cp site.env.example site.env && nano site.env
+install -m 600 /dev/null secrets.env && cat secrets.env.example > secrets.env
+printf 'secrets.env\n*.bak\n.env*\n!.env.example\n' > .gitignore
+git add -A && git commit -m "stack skeleton"
+```
+
+The `.env*` rule keeps every copy of an app's `.env` out of git, whatever its suffix. Run a secret scanner such as gitleaks over the full history before the repo goes anywhere.
+
+Load the variables into any shell before running later blocks:
+
+```bash
+set -a; . /opt/stack/site.env; set +a
+```
+
+| Path | Holds | In git |
+| --- | --- | --- |
+| `/opt/stack/site.env` | Domains, addresses, Telegram ID | Yes |
+| `/opt/stack/secrets.env` | Mailcow and PowerDNS API keys, bot token | No; goes in the encrypted offsite backup |
+| `/opt/stack/pdns/` | PowerDNS config drop-in and the secondaries list | Yes |
+| `/opt/stack/zones/` | Nightly plain-text export of every zone | Yes |
+| `/opt/stack/mailcow/overrides.md` | Every `mailcow.conf` value you change from default | Yes |
+| `/opt/stack/bin/` | The agent's wrapper scripts | Yes |
+| `/opt/mailcow-dockerized/` | Mailcow's own checkout; `mailcow.conf` holds passwords | No; covered by Mailcow's backup |
+
+To read which secrets are set without printing them: `sed -E 's/=.+/=set/' /opt/stack/secrets.env`.
+
+**2.3 Reboot test.** This proves the firewall and Docker coexist across a restart.
+
+```bash
+reboot
+# after reconnecting:
+nft list tables          # expect: table inet host, plus Docker's ip/ip6 tables
+docker run --rm hello-world
+hostname -f              # still srv.example.com (1.1)
+```
+
+- [ ] `docker compose version` prints v2
+- [ ] After reboot, both `inet host` and Docker's tables are present
+- [ ] `/opt/stack` committed; `secrets.env` is mode 600 and not tracked
+
